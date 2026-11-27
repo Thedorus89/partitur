@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pemutar Partitur Piano</title>
+<style>
+:root{--bg:#f6f4ef;--fg:#1d1b18;--card:#fff;--accent:#2f5d8a;--mut:#6b665e;--line:#ddd8cd;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#17181a;--fg:#ece9e2;--card:#fff;--accent:#7fb0e0;--mut:#a29d93;--line:#34363a}}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:Georgia,'Times New Roman',serif;padding:16px}
+h1{font-size:1.3rem;margin:0 0 4px}
+p.s{margin:0 0 14px;color:var(--mut);font-size:.9rem}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px;font-family:system-ui,sans-serif}
+button,label.f{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:10px 14px;font-size:.95rem;cursor:pointer}
+button.g,label.f{background:transparent;color:var(--fg);border:1px solid var(--line)}
+button:disabled{opacity:.5}
+input[type=file]{display:none}
+.t{display:flex;align-items:center;gap:6px;font-size:.9rem;color:var(--mut)}
+#st{font-family:system-ui,sans-serif;font-size:.85rem;color:var(--mut);margin:0 0 10px;min-height:1.2em}
+#sc{background:#fff;color:#000;border-radius:10px;padding:8px;overflow-x:auto;border:1px solid var(--line)}
+</style>
+</head>
+<body>
+<h1>Pemutar Partitur Piano</h1>
+<p class="s">Unggah partitur (PDF, PNG/JPG) atau MusicXML, lalu putar. Kursor biru mengikuti not yang sedang berbunyi.</p>
+<div class="bar">
+<button id="play" disabled>▶ Putar</button>
+<button id="stop" class="g" disabled>■ Berhenti</button>
+<label class="f">Unggah partitur<input id="file" type="file" accept=".xml,.musicxml,.pdf,.png,.jpg,.jpeg,.webp" multiple></label>
+<button id="demo" class="g">Contoh</button>
+<select id="nm" style="background:transparent;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:10px;font-size:.95rem"><option value="abc">Nama nada: C D E</option><option value="solfeg">Do Re Mi</option><option value="off">Tanpa nama</option></select>
+<span class="t">Tempo <input id="bpm" type="range" min="30" max="240" value="90"><b id="bv">90</b></span>
+</div>
+<div class="bar"><input id="key" type="password" placeholder="Anthropic API key (sk-ant-...)" autocomplete="off" style="flex:1;min-width:200px;padding:10px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--fg)"><button id="savekey" class="g">Simpan key</button></div>
+<p id="st">Memuat pustaka…</p>
+<div id="sc"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/opensheetmusicdisplay@1.8.9/build/opensheetmusicdisplay.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const D={w:8,h:4,q:2,e:1};
+function note(tok,staff){
+  const dot=tok.endsWith('.'); const t=dot?tok.slice(0,-1):tok;
+  const d=D[t[2]]*(dot?1.5:1);
+  const type={w:'whole',h:'half',q:'quarter',e:'eighth'}[t[2]];
+  return `<note><pitch><step>${t[0]}</step><octave>${t[1]}</octave></pitch><duration>${d}</duration><voice>${staff}</voice><type>${type}</type>${dot?'<dot/>':''}<staff>${staff}</staff></note>`;
+}
+function build(rh,lh){
+  const attr='<attributes><divisions>2</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves><clef number="1"><sign>G</sign><line>2</line></clef><clef number="2"><sign>F</sign><line>4</line></clef></attributes>';
+  const ms=rh.map((m,i)=>`<measure number="${i+1}">${i?'':attr}${m.split(' ').map(t=>note(t,1)).join('')}<backup><duration>8</duration></backup>${lh[i].split(' ').map(t=>note(t,2)).join('')}</measure>`).join('');
+  return `<?xml version="1.0" encoding="UTF-8"?><score-partwise version="3.1"><work><work-title>Ode to Joy (contoh)</work-title></work><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list><part id="P1">${ms}</part></score-partwise>`;
+}
+const SAMPLE=build(
+ ['E4q E4q F4q G4q','G4q F4q E4q D4q','C4q C4q D4q E4q','E4q. D4e D4h'],
+ ['C3h G2h','C3h G2h','C3h G2h','C3h G2h']);
+
+const PROMPT=`Transcribe the attached piano sheet music image into valid MusicXML (score-partwise 3.1). One part "Piano" with two staves (treble + bass), <divisions> large enough for all durations, correct key/time signatures, accidentals, rests, ties, and <backup> between staves. Each measure's durations must sum exactly to the time signature. Include every visible note. Output ONLY the XML document, no commentary, no markdown fences.`;
+function ex(t){const a=t.indexOf('<?xml')>=0?t.indexOf('<?xml'):t.indexOf('<score-partwise');const e=t.lastIndexOf('</score-partwise>');return a>=0&&e>a?t.slice(a,e+17):null}
+function check(xml){
+ const d=new DOMParser().parseFromString(xml,'application/xml');
+ const pe=d.querySelector('parsererror');if(pe)return 'XML not well-formed: '+pe.textContent.slice(0,150);
+ let dv=1,bt=4,bty=4;const bad=[];
+ d.querySelectorAll('measure').forEach(me=>{
+  let pos=0,max=0;
+  for(const c of me.children){
+   if(c.tagName==='attributes'){const a=c.querySelector('divisions'),b=c.querySelector('beats'),y=c.querySelector('beat-type');if(a)dv=+a.textContent;if(b)bt=+b.textContent;if(y)bty=+y.textContent}
+   else if(c.tagName==='note'){const du=c.querySelector('duration');if(du&&!c.querySelector('chord')&&!c.querySelector('grace'))pos+=+du.textContent}
+   else if(c.tagName==='backup')pos-=+c.querySelector('duration').textContent;
+   else if(c.tagName==='forward')pos+=+c.querySelector('duration').textContent;
+   max=Math.max(max,pos);
+  }
+  const exp=dv*4*bt/bty;
+  if(me.getAttribute('implicit')!=='yes'&&(max!==exp||pos!==exp))bad.push(me.getAttribute('number')+': '+max+'/'+pos+' vs '+exp);
+ });
+ return bad.length?'Measure duration mismatch (measure: max/end vs expected divisions): '+bad.slice(0,10).join('; '):'';
+}
+async function fixLoop(xml,sample){
+ for(let i=0;i<3;i++){
+  let err=check(xml);
+  if(!err||i===2){const r=await load(xml);if(!r){msg($('st').textContent+' (dibaca AI'+(i?', diperbaiki '+i+'x':'')+', mungkin ada not yang keliru)');return}err=r}
+  if(i===2)throw new Error(err);
+  msg('Memperbaiki hasil otomatis ('+(i+1)+'/2)… '+err.slice(0,70));
+  const res=await sample('This MusicXML failed with: '+err+'. Fix it and return the complete corrected MusicXML only, no commentary, no markdown fences. Every measure must sum exactly to its time signature in every staff (use backup/forward correctly), every note needs duration, voice and staff, and the structure must be valid score-partwise 3.1. MusicXML: '+xml,{modelTier:'complex',cache:false});
+  const f=ex(res.text);if(!f)throw new Error('perbaikan gagal');
+  xml=f;
+ }
+}
+function toImg(f){return new Promise((ok,no)=>{const im=new Image();im.onload=()=>ok(im);im.onerror=()=>no(new Error('gambar tidak bisa dibuka'));im.src=URL.createObjectURL(f)})}
+function cropBlob(im,y0,y1,sc){const c=document.createElement('canvas');c.width=Math.round(im.naturalWidth*sc);c.height=Math.round((y1-y0)*sc);const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality='high';g.drawImage(im,0,y0,im.naturalWidth,y1-y0,0,0,c.width,c.height);return new Promise(r=>c.toBlob(r,'image/png'))}
+function findSystems(im){
+ const w=im.naturalWidth,h=im.naturalHeight,whole=[{y0:0,y1:h,bars:[]}];
+ const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d',{willReadFrequently:true});g.drawImage(im,0,0);
+ const px=g.getImageData(0,0,w,h).data,rows=[];
+ for(let y=0;y<h;y++){let k=0;for(let x=0;x<w;x++){const o=(y*w+x)*4;if(px[o]+px[o+1]+px[o+2]<450)k++}if(k>w*.45)rows.push(y)}
+ const L=[];let s=-9,p=-9;for(const y of rows){if(y-p>1){if(p>=0)L.push((s+p)/2);s=y}p=y}if(p>=0)L.push((s+p)/2);
+ if(L.length<10)return whole;
+ const gaps=L.slice(1).map((v,i)=>v-L[i]).sort((a,b)=>a-b),sp=gaps[Math.floor(gaps.length/2)];
+ const st=[[L[0]]];for(let i=1;i<L.length;i++){if(L[i]-L[i-1]>sp*2)st.push([L[i]]);else st[st.length-1].push(L[i])}
+ if(st.length<2||!st.every(a=>a.length===5))return whole;
+ const gp=[];for(let i=1;i<st.length;i++)gp.push(st[i][0]-st[i-1][4]);
+ const mx=Math.max(...gp),single=mx<Math.min(...gp)*1.5;let gr=single?st.map(s=>[s]):[[st[0]]];if(!single)gp.forEach((v,i)=>{if(v>mx*.6)gr.push([st[i+1]]);else gr[gr.length-1].push(st[i+1])});
+ if(!single&&!gr.every(g=>g.length===2||g.length===3))return whole;
+ const sys=gr.map(g=>{if(single)return{t0:g[0][0],t1:g[0][4],s:1,ln:g[0]};const p=g.slice(-2);return{t0:p[0][0],t1:p[0][4],b0:p[1][0],b1:p[1][4],v:g.length===3}});
+ const dk=(x,y)=>{const o=(Math.round(y)*w+x)*4;return px[o]+px[o+1]+px[o+2]<450};
+ const vl=(x,a,b)=>{let k=0;for(let y=Math.round(a);y<=Math.round(b);y++)if(dk(x,y))k++;return k>=(b-a)*.9};
+ return sys.map((v,i)=>{const xs=[];for(let x=0;x<w;x++)if(vl(x,v.t0,v.t1)&&(v.s||vl(x,v.b0,v.b1)))xs.push(x);
+  const bars=[];xs.forEach(x=>{if(!bars.length||x-bars[bars.length-1].e>15)bars.push({s:x,e:x});else bars[bars.length-1].e=x});
+  return{s:v.s?1:0,y0:(v.v||v.s)?Math.max(0,Math.round(v.t0-3*sp)):(i?Math.round((sys[i-1].b1+v.t0)/2):0),y1:v.s?Math.min(h,Math.round(v.t1+3*sp)):v.v?Math.min(h,Math.round(v.b1+4*sp)):(i<sys.length-1?Math.round((v.b1+sys[i+1].t0)/2):h),bars:(()=>{const okb=bars.filter(b=>{if(!v.s)return true;let k=0;for(let y=Math.round(v.t0)+2;y<=Math.round(v.t1)-2;y++){if(v.ln.some(l=>Math.abs(l-y)<=1.5))continue;for(let d=2;d<=6;d++){if(b.s-d>=0&&dk(b.s-d,y))k++;if(b.e+d<w&&dk(b.e+d,y))k++}}return k<=3});let xL=0;while(xL<w&&!dk(xL,v.t0))xL++;const bs=okb.map(b=>(b.s+b.e)/2);if(!bs.length||bs[0]-xL>15)bs.unshift(xL);return bs})()}});
+}
+function stripCheck(x){const e=check(x);if(e)return e;const d=new DOMParser().parseFromString(x,'application/xml');const v=d.querySelector('divisions');return v&&+v.textContent===12?'':'divisions must be 12'}
+function SP(i,n,hint){return 'This image is system '+i+' of '+n+' of a piano score (grand staff: treble over bass). Transcribe exactly what is visible into valid MusicXML score-partwise 3.1, one part Piano with two staves. Use <divisions>12</divisions>. Include clefs, key and time signature at the start. '+(hint?'Known from system 1: '+hint+'; use these if not visible. ':'')+'Include every note, chord, rest, accidental and tie in both staves, using backup between staves. Each measure must sum exactly to the time signature in each staff. Output ONLY the XML, no commentary, no fences.'}
+async function readStrip(blob,i,n,hint,sample){
+ let xml=null,err='';
+ for(let t=0;t<2;t++){
+  const q=t===0?SP(i,n,hint):'This MusicXML of the attached image failed with: '+err+'. Fix it and return the complete corrected MusicXML only. divisions must be 12; every measure must sum exactly to the time signature in each staff. MusicXML: '+xml;
+  const res=await sample(q,{images:[blob],modelTier:'complex',cache:false});
+  const x=ex(res.text);if(!x){err='no XML found';continue}
+  xml=x;err=stripCheck(xml);if(!err)return xml;
+ }
+ if(!xml)throw new Error('sistem '+i+' gagal dibaca');
+ return xml;
+}
+function merge(xmls){
+ const P=new DOMParser();let base=null,n=0;
+ xmls.forEach(x=>{
+  const d=P.parseFromString(x,'application/xml'),ms=[...d.querySelectorAll('part > measure')];
+  if(!base){base=d;ms.forEach(m=>m.setAttribute('number',++n));return}
+  const part=base.querySelector('part');
+  ms.forEach((m,j)=>{m.setAttribute('number',++n);if(j===0){const a=[...m.children].find(c=>c.tagName==='attributes');if(a)m.removeChild(a)}part.appendChild(base.importNode(m,true))});
+ });
+ return new XMLSerializer().serializeToString(base);
+}
+async function readSystems(f,sample){
+ const im=await toImg(f),bands=findSystems(im),sc=Math.min(4,Math.max(1.5,1600/im.naturalWidth)),out=[];let hint='';
+ for(let i=0;i<bands.length;i++){
+  msg('Membaca sistem '+(i+1)+'/'+bands.length+'… (bisa beberapa menit)');
+  const blob=await cropBlob(im,bands[i][0],bands[i][1],sc);
+  const x=await readStrip(blob,i+1,bands.length,hint,sample);
+  out.push(x);
+  if(i===0){const d=new DOMParser().parseFromString(x,'application/xml'),g=s=>(d.querySelector(s)||{}).textContent;hint='fifths='+g('fifths')+', time='+g('beats')+'/'+g('beat-type')}
+ }
+ const r=await load(merge(out));
+ msg(r?'Gagal merender gabungan: '+r:$('st').textContent+' (dibaca AI per sistem, mungkin ada not yang keliru)');
+}
+function cropRect(im,x0,x1,y0,y1,sc){const c=document.createElement('canvas');c.width=Math.round((x1-x0)*sc);c.height=Math.round((y1-y0)*sc);const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality='high';g.drawImage(im,x0,y0,x1-x0,y1-y0,0,0,c.width,c.height);return new Promise(r=>c.toBlob(r,'image/png'))}
+function chunksOf(im,bands){
+ const out=[],W=im.naturalWidth;
+ bands.forEach(b=>{
+  const xs=b.bars||[];
+  if(xs.length<2){out.push({x0:0,x1:W,y0:b.y0,y1:b.y1,k:null,s:b.s});return}
+  const nm=xs.length-1;
+  for(let i=0;i<nm;i+=3){const j=Math.min(i+3,nm);out.push({x0:i?Math.round(xs[i]-6):0,x1:j===nm?Math.min(W,Math.round(xs[nm]+10)):Math.round(xs[j]+6),y0:b.y0,y1:b.y1,k:j-i,s:b.s})}
+ });
+ return out;
+}
+function CS(k,hint,first){return 'This image shows '+(k?'exactly '+k+' measure'+(k>1?'s':''):'all measures visible')+' of a single-staff melody line (treble clef; ignore the note-name letters above and the lyrics below)'+(first?', starting with the clef, key and time signature':'')+'. Transcribe exactly what is visible into compact valid MusicXML score-partwise 3.1: one part, ONE staff only (no bass staff). Measure 1 must start with an attributes element: divisions 12, treble clef, '+(hint?hint+' (not drawn here, use these)':'key and time signature as drawn')+'. Include every note, rest and tie. Each measure must sum exactly to the time signature. Omit stems, beams, directions and layout elements. Output ONLY the XML.'}
+function CP(k,hint,first,single){if(single)return CS(k,hint,first);return 'This image shows '+(k?'exactly '+k+' measure'+(k>1?'s':''):'all measures visible')+' of a piano score (grand staff: treble over bass)'+(first?', starting with the clef, key and time signature':'')+'. Transcribe exactly what is visible into compact valid MusicXML score-partwise 3.1: one part Piano, two staves. Measure 1 must start with an attributes element: divisions 12, staves 2, treble and bass clefs, '+(hint?hint+' (not drawn here, use these)':'key and time signature as drawn')+'. Include every note, chord, rest, accidental and tie in both staves, using backup between staves. Each measure must sum exactly to the time signature in each staff. Omit stems, beams, directions and layout elements. Output ONLY the XML.'}
+async function readChunk(blob,hint,sample,k,first,single){
+ let xml=null,err='';
+ for(let t=0;t<2;t++){
+  const q=(t===0||!xml)?CP(k,hint,first,single)+(first?TP:'')+PD:'This MusicXML of the attached image failed with: '+err+'. Fix it and return the complete corrected MusicXML only. divisions must be 12; every measure must sum exactly to the time signature in each staff. MusicXML: '+xml;
+  const res=await sample(q,{images:[blob],modelTier:'default',cache:false});
+  const x=ex(res.text);
+  if(!x){err=res.truncated?'output truncated':'no XML in reply: '+res.text.slice(0,100);continue}
+  xml=x;err=stripCheck(xml);if(!err)return xml;
+ }
+ if(!xml)throw new Error(err);
+ return xml;
+}
+async function readChunks(fs,sample){
+ const ims=await Promise.all(fs.map(toImg)),cs=ims.flatMap(im=>chunksOf(im,findSystems(im)).map(c=>({...c,im}))),out=new Array(cs.length),fails=[];let hint='',done=0;
+ const run=async i=>{const c=cs[i],sc=Math.min(5,Math.max(1.5,1000/(c.x1-c.x0)));
+  const blob=await cropRect(c.im,c.x0,c.x1,c.y0,c.y1,sc);
+  let pv=$('dbg');if(!pv){pv=document.createElement('img');pv.id='dbg';pv.style.cssText='max-width:100%;max-height:220px;border:1px solid var(--line);border-radius:8px;margin-bottom:10px;background:#fff';$('st').after(pv)}pv.src=URL.createObjectURL(blob);
+  out[i]=await readChunk(blob,hint,sample,c.k,c.x0===0,c.s).catch(e=>{fails.push(e.message||e.code);return null});
+  msg('Membaca bagian '+(++done)+'/'+cs.length+'… (bisa beberapa menit)')};
+ msg('Membaca bagian 0/'+cs.length+'… (bisa beberapa menit)');
+ await run(0);
+ if(!out[0])throw new Error('bagian pertama gagal: '+fails[0]);
+ const d=new DOMParser().parseFromString(out[0],'application/xml'),g=s=>(d.querySelector(s)||{}).textContent;
+ hint='key fifths='+g('fifths')+', time '+g('beats')+'/'+g('beat-type');
+ let n=1;await Promise.all([0,1].map(async()=>{while(n<cs.length){const i=n++;await run(i)}}));
+ const r=await load(merge(out.filter(Boolean)));
+ msg(r?'Gagal merender gabungan: '+r:$('st').textContent+' (dibaca AI per bagian'+(fails.length?', '+fails.length+' bagian gagal dan dilewati':'')+', mungkin ada not yang keliru)');
+}
+let curXml='';
+function addNames(xml,mode){
+ if(mode==='off')return xml;
+ const d=new DOMParser().parseFromString(xml,'application/xml');
+ if(d.querySelector('parsererror'))return xml;
+ const L={C:'Do',D:'Re',E:'Mi',F:'Fa',G:'Sol',A:'La',B:'Si'};
+ d.querySelectorAll('measure').forEach(me=>{
+  let grp=null;
+  const flush=()=>{if(!grp)return;const dir=d.createElement('direction');dir.setAttribute('placement',grp.sn==='1'?'above':'below');const dt=d.createElement('direction-type'),w=d.createElement('words');w.textContent=grp.names.join('/');dt.appendChild(w);dir.appendChild(dt);if(grp.staff){const s=d.createElement('staff');s.textContent=grp.sn;dir.appendChild(s)}me.insertBefore(dir,grp.first);grp=null};
+  [...me.children].filter(c=>c.tagName==='note').forEach(n=>{
+   const stf=n.querySelector('staff'),sn=stf?stf.textContent:'1';
+   if(grp&&grp.sn!==sn)flush();
+   if(n.querySelector('rest')){flush();return}
+   const p=n.querySelector('pitch');if(!p)return;
+   if([...n.querySelectorAll('tie')].some(t=>t.getAttribute('type')==='stop'))return;
+   const step=p.querySelector('step').textContent,alt=+((p.querySelector('alter')||{}).textContent||0);
+   const nm=(mode==='solfeg'?L[step]:step)+(alt>0?'#':alt<0?'b':'');
+   if(n.querySelector('chord')&&grp){grp.names.push(nm);return}
+   flush();grp={first:n,names:[nm],staff:!!stf,sn};
+  });
+  flush();
+ });
+ return new XMLSerializer().serializeToString(d);
+}
+let base=null,tm=[];
+const TP=' If a tempo marking is explicitly drawn above the first measure (a metronome mark such as quarter=72, or a word such as Moderato or Andante), this is an exception to the omit-directions rule: add to measure 1 a direction element containing <sound tempo="N"/>, where N is quarter-note beats per minute (about 50 Largo, 66 Adagio, 80 Andante, 108 Moderato, 130 Allegro, 170 Presto for words). Never invent a tempo that is not drawn.';
+function readTempos(xml){
+ const d=new DOMParser().parseFromString(xml,'application/xml'),p=d.querySelector('part');
+ if(!p)return [];
+ const U={whole:4,half:2,quarter:1,eighth:.5,'16th':.25};
+ const W=[[/largo/i,50],[/adagio/i,66],[/andante/i,80],[/moderato/i,108],[/allegretto/i,112],[/allegro/i,130],[/vivace/i,160],[/presto/i,180]];
+ const tm=[...p.querySelectorAll('measure')].map(m=>{
+  const s=m.querySelector('sound[tempo]');if(s&&+s.getAttribute('tempo')>0)return +s.getAttribute('tempo');
+  const mt=m.querySelector('metronome');
+  if(mt){const u=mt.querySelector('beat-unit'),pm=mt.querySelector('per-minute');if(u&&pm&&+pm.textContent>0)return +pm.textContent*(U[u.textContent]||1)*(mt.querySelector('beat-unit-dot')?1.5:1)}
+  const w=[...m.querySelectorAll('words')].map(x=>x.textContent).join(' ');
+  const h=W.find(r=>r[0].test(w));return h?h[1]:null;
+ });
+ let cur=null;return tm.map(v=>{if(v)cur=v;return cur});
+}
+function setTempo(xml){
+ tm=readTempos(xml);pv=pedalIntervals(readPedals(xml));base=tm.find(Boolean)||null;
+ if(base){const v=Math.max(30,Math.min(240,Math.round(base)));$('bpm').value=v;$('bv').textContent=v;if(v!==Math.round(base))base=v}
+}
+let pv=[];
+const PD=' Another exception to the omit-directions rule: if sustain pedal markings are drawn (Ped. and * signs, or a pedal bracket line under the staff), add at the correct position in the correct measure <direction placement="below"><direction-type><pedal type="start"/></direction-type></direction> for pedal down, <pedal type="stop"/> for release, and <pedal type="change"/> for a combined release and re-press. Never invent pedal marks that are not drawn.';
+function readPedals(xml){
+ const d=new DOMParser().parseFromString(xml,'application/xml'),p=d.querySelector('part');
+ if(!p)return [];
+ let div=1,ms=0;const ev=[];
+ p.querySelectorAll('measure').forEach(m=>{
+  let pos=0,max=0;
+  for(const c of m.children){
+   const tg=c.tagName;
+   if(tg==='attributes'){const a=c.querySelector('divisions');if(a)div=+a.textContent}
+   else if(tg==='note'){const du=c.querySelector('duration');if(du&&!c.querySelector('chord')&&!c.querySelector('grace'))pos+=+du.textContent}
+   else if(tg==='backup')pos-=+c.querySelector('duration').textContent;
+   else if(tg==='forward')pos+=+c.querySelector('duration').textContent;
+   else if(tg==='direction'){const o=c.querySelector('offset'),off=o?+o.textContent:0;c.querySelectorAll('pedal').forEach(pe=>{const ty=pe.getAttribute('type');if(ty==='start'||ty==='stop'||ty==='change')ev.push({t:ms+(pos+off)/(4*div),ty})})}
+   max=Math.max(max,pos);
+  }
+  ms+=max/(4*div);
+ });
+ return ev;
+}
+function pedalIntervals(ev){
+ ev.sort((a,b)=>a.t-b.t);const iv=[];let st=null;
+ ev.forEach(e=>{
+  if(e.ty==='start'){if(st===null)st=e.t}
+  else if(e.ty==='stop'){if(st!==null){iv.push([st,e.t]);st=null}}
+  else{if(st!==null)iv.push([st,e.t]);st=e.t}
+ });
+ if(st!==null)iv.push([st,Infinity]);
+ return iv;
+}
+const MODEL='claude-sonnet-5-5'; // ganti jika ingin model lain
+function getKey(){try{return localStorage.getItem('ak')||''}catch(e){return ''}}
+function makeSample(){
+ const key=getKey();if(!key)return null;
+ const b64=b=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);r.onerror=no;r.readAsDataURL(b)});
+ return async(prompt,o={})=>{
+  const content=[];
+  for(const im of (o.images||[]))content.push({type:'image',source:{type:'base64',media_type:im.type||'image/png',data:await b64(im)}});
+  content.push({type:'text',text:prompt});
+  let r,j;
+  for(let a=0;a<3;a++){
+   r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},body:JSON.stringify({model:MODEL,max_tokens:12000,messages:[{role:'user',content}]})});
+   if(r.status===429||r.status===529){await new Promise(z=>setTimeout(z,2000*(a+1)));continue}
+   break;
+  }
+  j=await r.json();
+  if(!r.ok)throw new Error((j.error&&j.error.message)||r.status);
+  return{text:j.content.filter(c=>c.type==='text').map(c=>c.text).join(''),truncated:j.stop_reason==='max_tokens'};
+ };
+}
+async function pdfToImages(f){
+ pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+ const doc=await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise,n=Math.min(doc.numPages,12),out=[];
+ for(let i=1;i<=n;i++){
+  msg('Mengubah PDF ke gambar, halaman '+i+'/'+n+'\u2026');
+  const pg=await doc.getPage(i),v0=pg.getViewport({scale:1}),vp=pg.getViewport({scale:Math.min(3,1600/v0.width)});
+  const c=document.createElement('canvas');c.width=Math.round(vp.width);c.height=Math.round(vp.height);
+  const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);
+  await pg.render({canvasContext:g,viewport:vp}).promise;
+  out.push(await new Promise(r=>c.toBlob(r,'image/png')));
+ }
+ return out;
+}
+async function expand(fs){
+ const out=[];
+ for(const x of fs){
+  if(/\.pdf$/i.test(x.name)||x.type==='application/pdf'){
+   if(!window.pdfjsLib)throw new Error('pdf.js gagal dimuat');
+   out.push(...await pdfToImages(x));
+  }else out.push(x);
+ }
+ return out;
+}
+let osmd,steps=[],cur=0,synth,ready=false;
+function msg(t){$('st').textContent=t}
+async function load(xml){
+  stop();
+  try{
+    curXml=xml;try{await osmd.load(addNames(xml,$('nm').value))}catch(e0){await osmd.load(xml)} osmd.render(); osmd.cursor.show();
+    steps=[]; const c=osmd.cursor; c.reset();
+    while(!c.iterator.EndReached){
+      const ts=c.iterator.currentTimeStamp.RealValue;
+      const ns=c.NotesUnderCursor().filter(n=>!n.isRest()&&!(n.NoteTie&&n.NoteTie.StartNote!==n))
+        .map(n=>({m:n.halfTone+12,d:n.Length.RealValue}));
+      steps.push({t:ts,ns,mi:c.iterator.CurrentMeasureIndex}); c.next();
+    }
+    c.reset(); cur=0;
+    $('play').disabled=false; $('stop').disabled=false;
+    setTempo(xml);msg(steps.length+' langkah not terbaca.'+(base?' Tempo '+Math.round(base)+' dari partitur.':'')+(pv.length?' Pedal: '+pv.length+' tanda.':'')+' Tekan Putar.');return null;
+  }catch(e){msg('Gagal membaca file: '+e.message);return e.message||String(e)}
+}
+async function play(){
+  await Tone.start(); stop();
+  const T=Tone.Transport,sl=+$('bpm').value,sp=mi=>240/(base?(tm[mi]||base)*sl/base:sl),sec=[];steps.forEach((s,i)=>{sec[i]=i?sec[i-1]+(s.t-steps[i-1].t)*sp(steps[i-1].mi):0});
+  const tsec=tw=>{let j=0;while(j+1<steps.length&&steps[j+1].t<=tw)j++;return sec[j]+(tw-steps[j].t)*sp(steps[j].mi)};
+  const hold=(i,n)=>{const rt=steps[i].t+n.d,iv=pv.find(a=>a[0]<=rt+1e-6&&rt<a[1]-1e-6),nat=n.d*sp(steps[i].mi);if(!iv)return nat;return Math.min(Math.max(nat,(iv[1]===Infinity?sec[sec.length-1]+4:tsec(iv[1]))-sec[i]),15)};
+  steps.forEach((s,i)=>{
+    T.schedule(time=>{
+      s.ns.forEach(n=>synth.triggerAttackRelease(Tone.Frequency(n.m,'midi'),Math.max(hold(i,n),.15),time));
+      Tone.Draw.schedule(()=>{while(cur<i){osmd.cursor.next();cur++}},time);
+    },0.15+sec[i]);
+  });
+  const last=steps[steps.length-1];
+  T.schedule(()=>Tone.Draw.schedule(stop,Tone.now()+1.2),0.15+sec[sec.length-1]+0.25*sp(last.mi)+0.5);
+  msg('Memutar…'); T.start();
+}
+function stop(){
+  if(!ready||!osmd.cursor)return;
+  Tone.Transport.stop(); Tone.Transport.cancel(); synth.releaseAll();
+  osmd.cursor.reset(); cur=0;
+}
+window.addEventListener('load',()=>{
+  if(!window.opensheetmusicdisplay||!window.Tone){msg('Pustaka gagal dimuat.');return}
+  osmd=new opensheetmusicdisplay.OpenSheetMusicDisplay($('sc'),{autoResize:true,drawTitle:true,followCursor:true});
+  synth=new Tone.PolySynth(Tone.Synth,{oscillator:{type:'triangle'},envelope:{attack:.005,decay:.4,sustain:.15,release:1.2}}).toDestination();
+  synth.volume.value=-8;synth.maxPolyphony=64; ready=true;
+  $('play').onclick=play; $('stop').onclick=()=>{stop();msg('Berhenti.')};
+  $('demo').onclick=()=>load(SAMPLE);
+  $('bpm').oninput=e=>$('bv').textContent=e.target.value;
+  $('nm').onchange=()=>{if(curXml)load(curXml)};
+  try{$('key').value=getKey()?'••••••••••••':''}catch(e){}
+  $('savekey').onclick=()=>{const v=$('key').value.trim();if(!v||v.startsWith('•'))return;try{localStorage.setItem('ak',v);$('key').value='••••••••••••';msg('API key tersimpan di browser ini.')}catch(e){msg('Tidak bisa menyimpan key.')}};
+  $('file').onchange=async e=>{
+    const fs=[...e.target.files].sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));e.target.value='';const f=fs[0];if(!f)return;
+    if(/\.(xml|musicxml)$/i.test(f.name)){const r=new FileReader();r.onload=()=>load(r.result);r.readAsText(f);return}
+    try{
+      const sample=makeSample();
+      if(!sample){msg('Isi API key Anthropic dulu (kolom di atas), lalu tekan Simpan.');return}
+      msg('Claude membaca partitur…');await readChunks(await expand(fs),sample);return;
+      const res=await sample(PROMPT,{images:[f],modelTier:'complex',cache:false,
+        onText:({text})=>msg('Menulis MusicXML… '+text.length+' karakter')});
+      const m=res.text.match(/<\?xml[\s\S]*<\/score-partwise>/)||res.text.match(/<score-partwise[\s\S]*<\/score-partwise>/);
+      if(!m)throw new Error(res.truncated?'hasil terpotong, coba gambar satu baris/halaman pendek':'XML tidak ditemukan');
+      await fixLoop(m[0],sample);
+      
+    }catch(err){msg('Gagal membaca gambar: '+(err.message||err.code))}
+  };
+  load(SAMPLE);
+});
+</script>
+</body>
+</html>
